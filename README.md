@@ -39,7 +39,7 @@ Die Rückkehrseite `/_nw/payment/return/{token}` zeigt „Zahlung wird geprüft�
 
 ## Mollie
 
-Mollie nimmt die Zahlung auf der gehosteten Mollie-Seite entgegen. Der Kunde wählt dort Karte, PayPal, SEPA, Klarna, Apple Pay u. a., je nachdem, was im Mollie-Konto aktiviert ist; das Bundle legt keine Zahlarten fest. Es nutzt die Mollie Payments API v2 über `symfony/http-client`, ohne Mollie-Paket.
+Mollie nimmt die Zahlung auf der gehosteten Mollie-Seite entgegen. Der Kunde wählt dort Karte, PayPal, SEPA-Überweisung, Apple Pay u. a., je nachdem, was im Mollie-Konto aktiviert ist; das Bundle legt keine Zahlarten fest. Zahlarten, die Mollie nur mit Bestellpositionen und Rechnungsadresse anbietet (Klarna und anderer Kauf auf Rechnung, Billie, Riverty), erscheinen nicht, weil das Bundle beides nicht überträgt; SEPA-Lastschrift gibt es bei Mollie nur für wiederkehrende Zahlungen. Es nutzt die Mollie Payments API v2 über `symfony/http-client`, ohne Mollie-Paket.
 
 **Einrichtung:** Im Mollie-Dashboard unter **Entwickler → API-Schlüssel** den Schlüssel kopieren (`test_…` für Tests, `live_…` für den Echtbetrieb). Unter **Inhalte → Zahlung einrichten** im Abschnitt **Mollie-Zugang** den Schlüssel eintragen und **Mollie aktiv** einschalten; ohne gespeicherten Schlüssel lässt sich Mollie nicht einschalten. Der Schlüssel wird wie der Stripe-Schlüssel verschlüsselt gespeichert, nie angezeigt und nicht versioniert. Ein Webhook muss nicht angelegt werden: Das Bundle übergibt Mollie die Adresse `<Domain>/_nw/payment/webhook/mollie` bei jeder Zahlung selbst.
 

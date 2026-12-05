@@ -172,7 +172,13 @@ final readonly class PaymentService
                         if ((int) $operation['amount'] !== $event->refundAmount || ('' !== $operation['provider_reference'] && $operation['provider_reference'] !== $event->refund->reference)) {
                             throw new \InvalidArgumentException('Refund event does not match operation.');
                         }
-                        $this->connection->update('tl_nw_payment_refund', ['provider_reference' => $event->refund->reference, 'succeeded' => $event->refund->succeeded ? 1 : 0, 'status' => $event->refund->status->value, 'tstamp' => time()], ['id' => $operation['id']]);
+                        // A settled refund (succeeded, failed, canceled) is never reopened by an older
+                        // read that arrives late; a later failure (Stripe) still counts.
+                        $settled = (bool) $operation['succeeded'] || \in_array($operation['status'], [RefundStatus::Failed->value, RefundStatus::Canceled->value], true);
+                        $open = \in_array($event->refund->status, [RefundStatus::Pending, RefundStatus::RequiresAction], true);
+                        if (!$settled || !$open) {
+                            $this->connection->update('tl_nw_payment_refund', ['provider_reference' => $event->refund->reference, 'succeeded' => $event->refund->succeeded ? 1 : 0, 'status' => $event->refund->status->value, 'tstamp' => time()], ['id' => $operation['id']]);
+                        }
                     }
                 }
                 if (\in_array($payment->status, [PaymentStatus::Open, PaymentStatus::Pending], true) && \in_array($event->status, [PaymentStatus::Refunded, PaymentStatus::PartiallyRefunded], true)) {
@@ -314,12 +320,11 @@ final readonly class PaymentService
                     $this->refund($payment->id, new Money((int) $refund['amount'], $payment->money->currency), (string) $refund['operation_token']);
                 } else {
                     $payment = $this->repository->find((int) $refund['payment_id']);
-                    $eventId = 'refund-fetch:'.$refund['id'].':'.bin2hex(random_bytes(16));
                     $provider = $this->provider($payment->provider);
                     if (!$provider instanceof RefundReconcilerInterface) {
                         throw new \LogicException('Provider cannot reconcile refunds.');
                     }
-                    $this->apply($payment->provider, $provider->refundEvent($eventId, $payment, (string) $refund['provider_reference'], (int) $refund['amount'], (string) $refund['operation_token']));
+                    $this->apply($payment->provider, self::refundFetchEvent((int) $refund['id'], $provider->refundEvent('refund-fetch:'.$refund['id'], $payment, (string) $refund['provider_reference'], (int) $refund['amount'], (string) $refund['operation_token'])));
                 }
             } catch (\Throwable $exception) {
                 $this->logger->error('Refund reconciliation deferred.', ['payment_id' => (int) $refund['payment_id'], 'failure_type' => $exception::class]);
@@ -444,6 +449,19 @@ final readonly class PaymentService
         }
 
         return null;
+    }
+
+    /**
+     * The event of one reconciliation read, with an id derived from the state read:
+     * the next minute's read of an unchanged refund is then a duplicate and writes no
+     * event (a refund can stay pending for hours). A stale read of an earlier state
+     * is usually a duplicate as well; apply() never moves a settled refund back.
+     */
+    private static function refundFetchEvent(int $operation, PaymentEvent $event): PaymentEvent
+    {
+        $state = implode(':', ['refund-fetch', $operation, $event->refund->status->value ?? 'none', $event->status->value, $event->refundedCents]);
+
+        return new PaymentEvent($state, $event->paymentId, $event->reference, $event->status, $event->money, $event->refundedCents, $event->testMode, $event->refund, $event->refundOperation, $event->refundAmount);
     }
 
     /**

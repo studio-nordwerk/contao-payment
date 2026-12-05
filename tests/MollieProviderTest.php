@@ -415,6 +415,39 @@ final class MollieProviderTest extends TestCase
         $this->assertSame([PaymentStatus::PartiallyRefunded, 500], [$stored->status, $stored->refundedCents]);
     }
 
+    public function testUnchangedPendingRefundIsLoggedOnceAndAStaleReadCannotReopenIt(): void
+    {
+        // Real Mollie refunds stay pending for hours while the cron reads them every
+        // minute: an unchanged state must not fill the event log, which the back end
+        // shows only in part.
+        $payment = $this->paid(1234);
+        $this->client->refundStatus = 'pending';
+        $operation = bin2hex(random_bytes(32));
+        $this->service->refund($payment->id, new Money(500), $operation);
+        $this->service->reconcile();
+        $this->service->reconcile();
+        $this->service->reconcile();
+        $this->assertSame(1, (int) $this->db->fetchOne("SELECT COUNT(*) FROM tl_nw_payment_event WHERE payment_id = ? AND provider_event_id LIKE 'refund-fetch:%'", [$payment->id]));
+
+        $this->client->settleRefunds('refunded');
+        $this->service->reconcile();
+        $row = $this->db->fetchAssociative('SELECT * FROM tl_nw_payment_refund WHERE operation_token = ?', [$operation]);
+        $this->assertIsArray($row);
+        $this->assertSame('succeeded', $row['status']);
+
+        // A cron run that read "pending" before the refund settled applies its read late.
+        foreach ($this->client->refunds as $index => $refund) {
+            $this->client->refunds[$index]['status'] = 'pending';
+        }
+        $stale = $this->mollie->refundEvent('stale:'.bin2hex(random_bytes(8)), $this->repository->find($payment->id), (string) $row['provider_reference'], 500, $operation);
+        $this->service->apply('mollie', $stale);
+        $after = $this->db->fetchAssociative('SELECT * FROM tl_nw_payment_refund WHERE operation_token = ?', [$operation]);
+        $this->assertIsArray($after);
+        $this->assertSame(['succeeded' => 1, 'status' => 'succeeded'], ['succeeded' => (int) $after['succeeded'], 'status' => $after['status']]);
+        $stored = $this->repository->find($payment->id);
+        $this->assertSame([PaymentStatus::PartiallyRefunded, 500], [$stored->status, $stored->refundedCents]);
+    }
+
     public function testFailedRefundFreesTheReservation(): void
     {
         $payment = $this->paid(1234);
