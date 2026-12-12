@@ -64,6 +64,64 @@ final class MollieProviderTest extends TestCase
         $this->service = new PaymentService($this->db, $this->repository, $this->settings, [new BankTransferProvider(), new StripeProvider($this->createMock(StripeClientInterface::class), $this->settings), new OnSiteProvider(), $this->mollie], [], new NullLogger());
     }
 
+    public function testPilotMollieLostCreationResponseKeepsOneCheckout(): void
+    {
+        $transport = $this->createMock(MollieClientInterface::class);
+        $seen = [];
+        $transport
+            ->method('request')
+            ->willReturnCallback(
+                function (string $method, string $path, array $parameters, string|null $key) use (&$seen): array {
+                    $reply = $this->client->request($method, $path, $parameters, $key);
+                    if ('post' === $method && '/payments' === $path) {
+                        $seen[] = [$reply['id'], $key, $parameters['metadata']['payment_id']];
+                        if (1 === \count($seen)) {
+                            throw new \RuntimeException('simulated lost response');
+                        }
+                    }
+
+                    return $reply;
+                },
+            )
+        ;
+        $routes = new RouteCollection();
+        $routes->add('nw_payment_webhook', new Route('/_nw/payment/webhook/{provider}'));
+        $provider = new MollieProvider($transport, $this->settings, new UrlGenerator($routes, $this->context));
+        $service = new PaymentService($this->db, $this->repository, $this->settings, [$provider], [], new NullLogger());
+        $payable = 'mollie-'.bin2hex(random_bytes(6));
+        $start = static fn () => $service->start('fixture', $payable, new Money(1250), 'mollie', 'https://shop.example', 'Order');
+
+        try {
+            $start();
+            $this->fail('First response was supposed to be lost');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('simulated lost response', $exception->getMessage());
+        }
+        $reserved = $this->repository->forPayable('fixture', $payable);
+        $this->assertNotNull($reserved);
+        $this->assertSame('', $reserved->reference);
+
+        try {
+            $service->start('fixture', $payable, new Money(1250), 'mollie', 'https://other.example', 'Order');
+            $this->fail('A different return URL must block the retry.');
+        } catch (\InvalidArgumentException $exception) {
+            $this->assertStringContainsString('Ungeklärter Checkout', $exception->getMessage());
+        }
+        $this->assertCount(1, $seen);
+        $retry = $start();
+        $this->assertSame($seen[0], $seen[1]);
+        $this->assertSame($seen[0][0], $retry->reference, json_encode($seen, JSON_THROW_ON_ERROR));
+    }
+
+    public function testOldUnresolvedCheckoutIsNotReposted(): void
+    {
+        $payment = $this->start(1250);
+        $this->db->update('tl_nw_payment', ['provider_reference' => '', 'created_at' => time() - 3600], ['id' => $payment->id]);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Ungeklärter Checkout');
+        $this->service->start('fixture', $payment->payableId, $payment->money, 'mollie', 'https://shop.example', 'Bestellung');
+    }
+
     protected function tearDown(): void
     {
         // The events stay (the event log is immutable by trigger); payments and refunds
@@ -81,7 +139,7 @@ final class MollieProviderTest extends TestCase
     {
         $payment = $this->start(1234);
         $request = $this->client->requests[0];
-        $this->assertSame(['post', '/payments', 'checkout:'.$payment->id], [$request['method'], $request['path'], $request['key']]);
+        $this->assertSame(['post', '/payments', 'checkout:'.hash('sha256', $payment->id.':'.$payment->token)], [$request['method'], $request['path'], $request['key']]);
         $body = $request['parameters'];
         $this->assertSame(['currency' => 'EUR', 'value' => '12.34'], $body['amount']);
         $this->assertSame('https://shop.example/_nw/payment/return/'.$payment->token, $body['redirectUrl']);

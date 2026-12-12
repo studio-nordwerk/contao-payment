@@ -8,7 +8,11 @@
     <?php if (($this->manual[$payment->provider] ?? false) && in_array($payment->status->value, ['open', 'pending'], true)): ?>
         <form data-turbo="false" method="post" action="contao?do=nw_payments"><input type="hidden" name="REQUEST_TOKEN" value="<?= $escape($this->requestToken) ?>"><input type="hidden" name="payment" value="<?= $payment->id ?>"><button class="tl_submit" name="action" value="confirm"><?= 'on_site' === $payment->provider ? 'Zahlung vor Ort bestätigen' : 'Vorkasse bestätigen' ?></button></form>
     <?php endif; ?>
-    <?php if (in_array($payment->status->value, ['paid', 'partially_refunded'], true)): ?>
+    <?php if ($payment->refundReview): ?>
+        <strong>Erstattung zurückgesetzt. Weitere Erstattungen gesperrt. Bitte Anbieter, Bestellung und Belege manuell abgleichen.</strong>
+    <?php elseif ('' === $payment->reference && !($this->manual[$payment->provider] ?? false)): ?>
+        <strong>Checkout ohne Bestätigung. Vor weiteren Schritten beim Anbieter prüfen.</strong>
+    <?php elseif (in_array($payment->status->value, ['paid', 'partially_refunded'], true)): ?>
         <form data-turbo="false" method="post" action="contao?do=nw_payments"><input type="hidden" name="REQUEST_TOKEN" value="<?= $escape($this->requestToken) ?>"><input type="hidden" name="payment" value="<?= $payment->id ?>"><input type="hidden" name="operation" value="<?= $escape(bin2hex(random_bytes(32))) ?>"><label for="refund_<?= $payment->id ?>">Erstattung in Cent</label><input class="tl_text" type="number" id="refund_<?= $payment->id ?>" name="amount" min="1" max="<?= $payment->money->cents - $payment->refundedCents ?>" value="<?= $payment->money->cents - $payment->refundedCents ?>" required><?php if ('bank_transfer' === $payment->provider): ?><p>Bereits überwiesene Erstattung dokumentieren.</p><?php elseif ('on_site' === $payment->provider): ?><p>Bereits ausgezahlte Erstattung dokumentieren.</p><?php endif; ?><button class="tl_submit" name="action" value="refund">Erstatten</button></form>
     <?php endif; ?>
 </td></tr><?php endforeach; ?>

@@ -45,6 +45,6 @@ final readonly class PaymentRepository
      */
     private function hydrate(array $row): Payment
     {
-        return new Payment((int) $row['id'], (string) $row['payable_type'], (string) $row['payable_id'], new Money((int) $row['amount'], (string) $row['currency']), (string) $row['provider'], (string) $row['provider_reference'], PaymentStatus::from((string) $row['status']), (int) $row['refunded_amount'], (string) $row['return_token'], (bool) $row['test_mode']);
+        return new Payment((int) $row['id'], (string) $row['payable_type'], (string) $row['payable_id'], new Money((int) $row['amount'], (string) $row['currency']), (string) $row['provider'], (string) $row['provider_reference'], PaymentStatus::from((string) $row['status']), (int) $row['refunded_amount'], (string) $row['return_token'], (bool) $row['test_mode'], (bool) ($row['refund_review'] ?? false));
     }
 }

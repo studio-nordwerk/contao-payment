@@ -17,6 +17,7 @@ use Nordwerk\PaymentBundle\Domain\RefundRejectedException;
 use Nordwerk\PaymentBundle\Domain\RefundResult;
 use Nordwerk\PaymentBundle\Domain\RefundStatus;
 use Nordwerk\PaymentBundle\Domain\ResumableCheckoutInterface;
+use Nordwerk\PaymentBundle\Domain\RetryPolicyInterface;
 use Nordwerk\PaymentBundle\Domain\UnsignedWebhookInterface;
 use Nordwerk\PaymentBundle\Settings\PaymentSettings;
 use Symfony\Component\HttpFoundation\Request;
@@ -27,7 +28,7 @@ use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
  * signature, only a payment id; the state is therefore always read from the API with
  * our own key and compared with the stored payment (PaymentService::apply()).
  */
-final readonly class MollieProvider implements PaymentProviderInterface, PolledProviderInterface, ResumableCheckoutInterface, RefundReconcilerInterface, UnsignedWebhookInterface
+final readonly class MollieProvider implements PaymentProviderInterface, RetryPolicyInterface, PolledProviderInterface, ResumableCheckoutInterface, RefundReconcilerInterface, UnsignedWebhookInterface
 {
     public const PAYMENT_ID = '/^tr_[A-Za-z0-9]{4,64}$/D';
     private const REFUND_ID = '/^re_[A-Za-z0-9]{4,64}$/D';
@@ -83,6 +84,21 @@ final readonly class MollieProvider implements PaymentProviderInterface, PolledP
         return \is_string($id) && 1 === preg_match(self::PAYMENT_ID, $id) ? $id : null;
     }
 
+    public function checkoutFingerprint(string $origin, string $description): string
+    {
+        return hash_hmac('sha256', json_encode([$origin, $description, $this->webhookUrl($origin)], JSON_THROW_ON_ERROR), $this->settings->secret('mollieApiKey'));
+    }
+
+    public function checkoutRetrySeconds(): int
+    {
+        return 55 * 60;
+    }
+
+    public function refundRetrySeconds(): int|null
+    {
+        return null;
+    }
+
     public function createCheckout(PaymentRequest $request): CheckoutResult
     {
         $payment = $request->payment;
@@ -97,7 +113,7 @@ final readonly class MollieProvider implements PaymentProviderInterface, PolledP
         if (null !== $webhook) {
             $body['webhookUrl'] = $webhook;
         }
-        $mollie = $this->client->request('post', '/payments', $body, 'checkout:'.$payment->id);
+        $mollie = $this->client->request('post', '/payments', $body, $request->idempotencyKey());
         $event = $this->paymentEvent($mollie);
         if ($event->testMode !== $payment->testMode || $event->paymentId !== $payment->id || !$event->money->equals($payment->money)) {
             throw new \RuntimeException('Mollie response does not match payment or mode.');

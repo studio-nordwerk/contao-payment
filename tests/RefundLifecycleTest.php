@@ -107,6 +107,14 @@ final class RefundLifecycleTest extends TestCase
         $this->assertSame(200, $repository->find($payment->id)->refundedCents);
         $this->assertFalse($service->refund($payment->id, new Money(100), $operation)->succeeded);
         $this->assertSame('failed', $service->refund($payment->id, new Money(100), $operation)->status->value);
+        // Stripe reports a late failure of the last succeeded refund. The unrelated
+        // earlier refund remains in the total. The order needs a manual review.
+        $refunds[$third->reference]['status'] = 'failed';
+        $session['payment_intent']['latest_charge']['amount_refunded'] = 100;
+        $apply('refund.failed', $refunds[$third->reference]);
+        $this->assertSame('failed', $this->refundStatus($db, $thirdOperation));
+        $this->assertSame(100, $repository->find($payment->id)->refundedCents);
+        $this->assertTrue($repository->find($payment->id)->refundReview);
         $db->close();
     }
 

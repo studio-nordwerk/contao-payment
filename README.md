@@ -18,6 +18,18 @@ Optionale Overrides: `NW_PAYMENT_STRIPE_SECRET_KEY`, `NW_PAYMENT_STRIPE_WEBHOOK_
 
 ## Zahlungsablauf
 
+### Ab Version 1.3.1
+
+Vor der ersten Bestellung nach einem Update die Datenbank über den Contao Manager aktualisieren und den Produktionscache leeren. Die Tabelle `tl_nw_payment` erhält die Felder `checkout_fingerprint` und `refund_review`. Eigene Integrationen rufen `PaymentService::start()` für Stripe und Mollie erst nach Abschluss ihrer Bestelltransaktion auf. Bei einer offenen äußeren Transaktion bricht der Start vor dem Aufruf des Anbieters ab.
+
+Stripe und Mollie nutzen `RetryPolicyInterface`. Vor dem ersten Aufruf speichert das Paket eine feste Zahlungs-ID und einen Prüfwert für die Anfrage. Fehlt die Antwort, kann bei unveränderter Anfrage und identischem Schlüssel derselbe Vorgang bei Mollie innerhalb von 55 Minuten und bei Stripe innerhalb von 23 Stunden fortgesetzt werden. Diese Grenzen enthalten einen Zeitpuffer gegenüber den [Mollie](https://docs.mollie.com/reference/api-idempotency)- und [Stripe](https://docs.stripe.com/api/idempotent_requests)-Fristen. Eine bekannte Referenz kann weiterhin abgefragt werden.
+
+**Checkout ohne Bestätigung** bedeutet, dass die Zuordnung zum Anbieter noch fehlt. Nach Ablauf der Frist oder bei geänderten Daten die Zahlung anhand von Uhrzeit, Betrag und Zahlungs-ID im Anbieterkonto prüfen. Vor Klärung weder neu kassieren noch die ursprüngliche Zahlung löschen. Auch eine Stripe-Erstattung ohne Referenz wird nach 23 Stunden nicht erneut gesendet.
+
+**Erstattung zurückgesetzt** erscheint, wenn eine fehlgeschlagene oder abgebrochene Erstattung die bestätigte Erstattungssumme verringert. Unter Zahlungen steht dann der korrigierte Betrag. Weitere Ereignisse bleiben im Protokoll, weitere Erstattungen im Backend sind für diesen Vorgang gesperrt. Bestellung, Rechnungen und Gutschriften bleiben bestehen. Die Buchhaltung gleicht die Belege und den tatsächlichen Geldfluss beim Anbieter ab. Für diesen Ausnahmefall gibt es keine automatische Freigabe und keine automatische Belegkorrektur.
+
+### Integration
+
 Das nutzende Bundle implementiert `PayableResolverInterface` und registriert den Service mit Autoconfiguration. `supports()` identifiziert den Bezugstyp; `paid()` und `refunded()` werden nur bei neuen, akzeptierten Zustandsänderungen aufgerufen. Der Typ darf keine Anbieter- oder Bestelllogik ins Payment-Bundle bringen. Resolver müssen transaktional und wiederholbar arbeiten; Versand erfolgt über eine Outbox.
 
 **Anbieter** sind austauschbar. Ein Anbieter besteht aus zwei Services, die per Autoconfiguration gefunden werden, auch aus anderen Bundles:

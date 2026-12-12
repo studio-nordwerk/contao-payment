@@ -12,6 +12,8 @@ use Nordwerk\PaymentBundle\Domain\PayableResolverInterface;
 use Nordwerk\PaymentBundle\Domain\Payment;
 use Nordwerk\PaymentBundle\Domain\PaymentEvent;
 use Nordwerk\PaymentBundle\Domain\PaymentStatus;
+use Nordwerk\PaymentBundle\Domain\RefundResult;
+use Nordwerk\PaymentBundle\Domain\RefundStatus;
 use Nordwerk\PaymentBundle\Persistence\PaymentRepository;
 use Nordwerk\PaymentBundle\Persistence\PaymentService;
 use Nordwerk\PaymentBundle\Provider\BankTransferProvider;
@@ -34,6 +36,12 @@ final class PaymentProcessingTest extends TestCase
     private StripeProvider $stripe;
     private RecordingResolver $resolver;
 
+    /**
+     * @var array<string, mixed>|false|null
+     */
+    private array|false|null $originalSettings = null;
+    private string $onlinePayable = '';
+
     protected function setUp(): void
     {
         $parts = parse_url((string) getenv('DATABASE_URL'));
@@ -51,9 +59,115 @@ final class PaymentProcessingTest extends TestCase
         $this->service = new PaymentService($this->db, $this->repository, $this->settings, [new BankTransferProvider(), $this->stripe, new OnSiteProvider()], [$this->resolver], new NullLogger());
     }
 
-    protected function tearDown(): void
+    private function independentCheckout(): string
     {
         $this->db->rollBack();
+        $this->originalSettings = $this->db->fetchAssociative('SELECT * FROM tl_nw_payment_settings WHERE id = 1');
+        $this->db->executeStatement('DELETE FROM tl_nw_payment_settings');
+        $this->settings->save(true, true, true, 'sk_test_local_fixture', 'whsec_local_fixture');
+        $this->onlinePayable = bin2hex(random_bytes(8));
+
+        return $this->onlinePayable;
+    }
+
+    public function testOnlineReservationCannotBeRolledBackByCaller(): void
+    {
+        $this->expectException(\LogicException::class);
+        $this->service->start('fixture', 'nested', new Money(1250), 'stripe', 'https://shop.example', 'Order');
+    }
+
+    public function testPilotStripeLostCreationResponseKeepsOneCheckout(): void
+    {
+        $client = $this->createMock(StripeClientInterface::class);
+        $sessions = [];
+        $client
+            ->method('request')
+            ->willReturnCallback(
+                static function (string $method, string $path, array $parameters, string|null $key) use (&$sessions): array {
+                    $first = [] === $sessions;
+                    $sessions[$key] ??= ['id' => 'cs_fixture_'.\count($sessions), 'url' => 'https://checkout.example.test/', 'livemode' => false, 'metadata' => $parameters['metadata']];
+                    if ($first) {
+                        throw new \RuntimeException('simulated lost response');
+                    }
+
+                    return $sessions[$key];
+                },
+            )
+        ;
+        $service = new PaymentService($this->db, $this->repository, $this->settings, [new StripeProvider($client, $this->settings)], [], new NullLogger());
+        $payable = $this->independentCheckout();
+        $start = static fn () => $service->start('fixture', $payable, new Money(1250), 'stripe', 'https://shop.example', 'Order');
+
+        try {
+            $start();
+            $this->fail('First response was supposed to be lost');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('simulated lost response', $exception->getMessage());
+        }
+        $retry = $start();
+        $this->assertSame('cs_fixture_0', $retry->reference, json_encode(array_keys($sessions), JSON_THROW_ON_ERROR));
+    }
+
+    public function testPilotStripeFailedRefundNeedsReconciliation(): void
+    {
+        $client = $this->createMock(StripeClientInterface::class);
+        $client
+            ->method('request')
+            ->willReturn(['id' => 'cs_probe', 'url' => 'https://checkout.example.test/', 'livemode' => false])
+        ;
+        $service = new PaymentService($this->db, $this->repository, $this->settings, [new StripeProvider($client, $this->settings)], [$this->resolver], new NullLogger());
+        $payable = $this->independentCheckout();
+        $service->start('fixture', $payable, new Money(1000), 'stripe', 'https://shop.example', 'Order');
+        $payment = $this->repository->forPayable('fixture', $payable);
+        $this->assertNotNull($payment);
+        $service->apply('stripe', new PaymentEvent('probe-paid:'.$payable, $payment->id, $payment->reference, PaymentStatus::Paid, $payment->money));
+        $service->apply('stripe', new PaymentEvent('probe-refunded:'.$payable, $payment->id, $payment->reference, PaymentStatus::PartiallyRefunded, $payment->money, 200));
+        $failure = new RefundResult('re_probe', false, RefundStatus::Failed);
+        $service->apply('stripe', new PaymentEvent('probe-reversal:'.$payable, $payment->id, $payment->reference, PaymentStatus::Paid, $payment->money, 0, true, $failure, '', 200));
+        $corrected = $this->repository->find($payment->id);
+        $this->assertSame(0, $corrected->refundedCents);
+        $this->assertTrue($corrected->refundReview);
+        $this->assertSame(PaymentStatus::Paid, $corrected->status);
+        $this->assertFalse($service->apply('stripe', new PaymentEvent('late-total:'.$payable, $payment->id, $payment->reference, PaymentStatus::PartiallyRefunded, $payment->money, 200)));
+        $this->assertSame(1, $this->resolver->paidCalls);
+        $this->assertSame(1, $this->resolver->refundCalls);
+        $this->expectException(\InvalidArgumentException::class);
+        $service->refund($payment->id, new Money(200), bin2hex(random_bytes(32)));
+    }
+
+    public function testUnresolvedStripeRefundIsNotPostedAgainAfterWindow(): void
+    {
+        $payable = $this->independentCheckout();
+        $client = $this->createMock(StripeClientInterface::class);
+        $client
+            ->expects($this->once())
+            ->method('request')
+            ->willReturn(['id' => 'cs_timeout', 'url' => 'https://checkout.example.test/', 'livemode' => false])
+        ;
+        $service = new PaymentService($this->db, $this->repository, $this->settings, [new StripeProvider($client, $this->settings)], [], new NullLogger());
+        $service->start('fixture', $payable, new Money(1000), 'stripe', 'https://shop.example', 'Order');
+        $payment = $this->repository->forPayable('fixture', $payable);
+        $this->assertNotNull($payment);
+        $service->apply('stripe', new PaymentEvent('timeout-paid:'.$payable, $payment->id, $payment->reference, PaymentStatus::Paid, $payment->money));
+        $operation = bin2hex(random_bytes(32));
+        $this->db->insert('tl_nw_payment_refund', ['created_at' => time() - 86400, 'payment_id' => $payment->id, 'amount' => 100, 'operation_token' => $operation, 'provider_reference' => '']);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Ungeklärte Erstattung');
+        $service->refund($payment->id, new Money(100), $operation);
+    }
+
+    protected function tearDown(): void
+    {
+        if ($this->db->isTransactionActive()) {
+            $this->db->rollBack();
+        } elseif (null !== $this->originalSettings) {
+            $this->db->executeStatement('DELETE FROM tl_nw_payment_refund WHERE payment_id IN (SELECT id FROM tl_nw_payment WHERE payable_type = ? AND payable_id = ?)', ['fixture', $this->onlinePayable]);
+            $this->db->delete('tl_nw_payment', ['payable_type' => 'fixture', 'payable_id' => $this->onlinePayable]);
+            $this->db->executeStatement('DELETE FROM tl_nw_payment_settings');
+            if (false !== $this->originalSettings) {
+                $this->db->insert('tl_nw_payment_settings', $this->originalSettings);
+            }
+        }
         $this->db->close();
     }
 
@@ -206,7 +320,7 @@ final class PaymentProcessingTest extends TestCase
                     if ('post' === $method) {
                         $session = ['id' => 'cs_fixture', 'url' => 'https://checkout.example.test', 'livemode' => false, 'metadata' => $parameters['metadata'], 'amount_total' => 1000, 'currency' => 'eur', 'status' => 'complete', 'payment_status' => 'paid'];
                         self::assertSame('payment', $parameters['mode']);
-                        self::assertSame('checkout:'.$parameters['metadata']['payment_id'], $idempotencyKey);
+                        self::assertMatchesRegularExpression('/^checkout:[a-f0-9]{64}$/D', (string) $idempotencyKey);
                         self::assertArrayNotHasKey('automatic_payment_methods', $parameters);
                         self::assertArrayNotHasKey('payment_method_types', $parameters);
                     }
@@ -216,7 +330,7 @@ final class PaymentProcessingTest extends TestCase
             )
         ;
         $service = new PaymentService($this->db, $this->repository, $this->settings, [new BankTransferProvider(), new StripeProvider($client, $this->settings), new OnSiteProvider()], [$this->resolver], new NullLogger());
-        $payable = bin2hex(random_bytes(8));
+        $payable = $this->independentCheckout();
         $service->start('fixture', $payable, new Money(1000), 'stripe', 'https://example.test', 'Fixture');
         $payment = $this->repository->forPayable('fixture', $payable);
         $this->assertNotNull($payment);
@@ -268,7 +382,7 @@ final class PaymentProcessingTest extends TestCase
             )
         ;
         $service = new PaymentService($this->db, $this->repository, $this->settings, [new BankTransferProvider(), new StripeProvider($client, $this->settings), new OnSiteProvider()], [], new NullLogger());
-        $payable = bin2hex(random_bytes(8));
+        $payable = $this->independentCheckout();
         $first = $service->start('fixture', $payable, new Money(1000), 'stripe', 'https://example.test', 'Fixture');
         $retry = $service->start('fixture', $payable, new Money(1000), 'stripe', 'https://example.test', 'Fixture');
         $this->assertSame($first->reference, $retry->reference);

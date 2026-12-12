@@ -17,6 +17,7 @@ final readonly class Payment
         public int $refundedCents = 0,
         public string $token = '',
         public bool $testMode = true,
+        public bool $refundReview = false,
     ) {
     }
 }

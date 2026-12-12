@@ -20,6 +20,8 @@ $GLOBALS['TL_DCA']['tl_nw_payment'] = [
         'checked_at' => ['sql' => 'bigint unsigned NOT NULL default 0'],
         'updated_at' => ['sql' => 'bigint unsigned NOT NULL default 0'],
         'refunded_amount' => ['sql' => 'bigint unsigned NOT NULL default 0'],
+        'checkout_fingerprint' => ['sql' => "varchar(64) NOT NULL default ''"],
+        'refund_review' => ['sql' => "char(1) NOT NULL default ''"],
         'return_token' => ['sql' => "varchar(64) NOT NULL default ''"],
         'test_mode' => ['sql' => "char(1) NOT NULL default '1'"],
     ],

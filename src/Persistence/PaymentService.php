@@ -22,6 +22,7 @@ use Nordwerk\PaymentBundle\Domain\RefundRejectedException;
 use Nordwerk\PaymentBundle\Domain\RefundResult;
 use Nordwerk\PaymentBundle\Domain\RefundStatus;
 use Nordwerk\PaymentBundle\Domain\ResumableCheckoutInterface;
+use Nordwerk\PaymentBundle\Domain\RetryPolicyInterface;
 use Nordwerk\PaymentBundle\Domain\ReturnUrlProviderInterface;
 use Nordwerk\PaymentBundle\Settings\PaymentSettings;
 use Psr\Log\LoggerInterface;
@@ -122,11 +123,26 @@ final readonly class PaymentService
             throw new \InvalidArgumentException('Zahlart nicht verfügbar.');
         }
 
-        // The payable uniqueness and row lock also serialize simultaneous checkout retries.
+        $gateway = $this->provider($provider);
+        $durable = $gateway instanceof RetryPolicyInterface;
+        if ($durable && $this->connection->isTransactionActive()) {
+            throw new \LogicException('Online checkout requires an independently committed reservation.');
+        }
+
+        // Commit the identity before contacting the provider. A timeout or a lost
+        // response must never roll back the token used for the next POST.
+        $fingerprint = $durable ? $gateway->checkoutFingerprint($origin, $description) : '';
+        $reserve = function () use ($type, $id, $money, $provider, $fingerprint): int {
+            $now = time();
+            $this->connection->executeStatement('INSERT INTO tl_nw_payment (tstamp, payable_type, payable_id, amount, currency, provider, status, created_at, updated_at, return_token, test_mode, checkout_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)', [$now, $type, $id, $money->cents, $money->currency, $provider, 'open', $now, $now, bin2hex(random_bytes(32)), $this->settings->testMode() ? 1 : 0, $fingerprint]);
+
+            return (int) $this->connection->lastInsertId();
+        };
+        $reservedId = $durable ? $this->connection->transactional($reserve) : null;
+
         return $this->connection->transactional(
-            function () use ($type, $id, $money, $provider, $origin, $description): CheckoutResult {
-                $this->connection->executeStatement('INSERT INTO tl_nw_payment (tstamp, payable_type, payable_id, amount, currency, provider, status, created_at, updated_at, return_token, test_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)', [time(), $type, $id, $money->cents, $money->currency, $provider, 'open', time(), time(), bin2hex(random_bytes(32)), $this->settings->testMode() ? 1 : 0]);
-                $payment = $this->repository->find((int) $this->connection->lastInsertId(), true);
+            function () use ($reserve, $reservedId, $money, $provider, $gateway, $origin, $description): CheckoutResult {
+                $payment = $this->repository->find($reservedId ?? $reserve(), true);
                 if ($payment->provider !== $provider || !$payment->money->equals($money)) {
                     throw new \InvalidArgumentException('Payment retry does not match original checkout.');
                 }
@@ -144,7 +160,13 @@ final readonly class PaymentService
 
                     return $resumable instanceof ResumableCheckoutInterface ? $resumable->resumeCheckout(new PaymentRequest($payment, $origin.'/_nw/payment/return/'.$payment->token, $description)) : new CheckoutResult($payment->reference);
                 }
-                $result = $this->provider($provider)->createCheckout(new PaymentRequest($payment, $origin.'/_nw/payment/return/'.$payment->token, $description));
+                if ($gateway instanceof RetryPolicyInterface) {
+                    $attempt = $this->connection->fetchAssociative('SELECT created_at, checkout_fingerprint FROM tl_nw_payment WHERE id = ?', [$payment->id]);
+                    if (false === $attempt || (int) $attempt['created_at'] + $gateway->checkoutRetrySeconds() <= time() || !hash_equals((string) $attempt['checkout_fingerprint'], $gateway->checkoutFingerprint($origin, $description))) {
+                        throw new \InvalidArgumentException('Ungeklärter Checkout. Bitte zuerst beim Zahlungsanbieter prüfen.');
+                    }
+                }
+                $result = $gateway->createCheckout(new PaymentRequest($payment, $origin.'/_nw/payment/return/'.$payment->token, $description));
                 $this->connection->update('tl_nw_payment', ['provider_reference' => $result->reference, 'updated_at' => time()], ['id' => $payment->id]);
 
                 return $result;
@@ -166,7 +188,7 @@ final readonly class PaymentService
                 if ($this->connection->fetchOne('SELECT id FROM tl_nw_payment_event WHERE provider = ? AND provider_event_id = ?', [$provider, $event->eventId])) {
                     return false;
                 }
-                if (null !== $event->refund) {
+                if (!$payment->refundReview && null !== $event->refund) {
                     $operation = $this->connection->fetchAssociative('SELECT * FROM tl_nw_payment_refund WHERE payment_id = ? AND (provider_reference = ? OR operation_token = ?) FOR UPDATE', [$payment->id, $event->refund->reference, $event->refundOperation]);
                     if (false !== $operation) {
                         if ((int) $operation['amount'] !== $event->refundAmount || ('' !== $operation['provider_reference'] && $operation['provider_reference'] !== $event->refund->reference)) {
@@ -192,9 +214,24 @@ final readonly class PaymentService
                 if (\in_array($event->status, [PaymentStatus::Refunded, PaymentStatus::PartiallyRefunded], true) && (!$refundChanged || (PaymentStatus::Refunded === $event->status) !== ($event->refundedCents === $payment->money->cents))) {
                     $changed = false;
                 }
+                // A failed refund can lower the provider's current total. Ordinary delayed
+                // notifications must never lower it. Keep the old audit entries, stop further
+                // payouts and do not replay order or invoice callbacks.
+                $reversal = !$payment->refundReview
+                    && $previous > $event->refundedCents
+                    && \in_array($event->refund?->status, [RefundStatus::Failed, RefundStatus::Canceled], true)
+                    && $event->refundAmount > 0
+                    && $event->status === (0 === $event->refundedCents ? PaymentStatus::Paid : PaymentStatus::PartiallyRefunded);
+                $changed = !$payment->refundReview && ($changed || $reversal);
                 $this->connection->insert('tl_nw_payment_event', ['tstamp' => time(), 'payment_id' => $payment->id, 'provider' => $provider, 'provider_event_id' => $event->eventId, 'status' => $event->status->value, 'refunded_amount' => $event->refundedCents, 'received_at' => time(), 'applied' => $changed ? 1 : 0]);
                 if (!$changed) {
                     return false;
+                }
+                if ($reversal) {
+                    $this->connection->update('tl_nw_payment', ['status' => $event->status->value, 'refunded_amount' => $event->refundedCents, 'refund_review' => '1', 'updated_at' => time(), 'tstamp' => time()], ['id' => $payment->id]);
+                    $this->logger->warning('Refund reversed. Reconcile payment, order and credit notes manually.', ['payment_id' => $payment->id, 'previous' => $previous, 'current' => $event->refundedCents]);
+
+                    return true;
                 }
                 $this->connection->update('tl_nw_payment', ['status' => $event->status->value, 'refunded_amount' => max($previous, $event->refundedCents), 'updated_at' => time(), 'tstamp' => time()], ['id' => $payment->id]);
                 $updated = $this->repository->find($payment->id);
@@ -241,6 +278,9 @@ final readonly class PaymentService
         $this->connection->transactional(
             function () use ($id, $money, $operation, $testMode): void {
                 $payment = $this->repository->find($id, true);
+                if ($payment->refundReview) {
+                    throw new \InvalidArgumentException('Erstattung zurückgesetzt. Bitte Zahlungen und Belege manuell abgleichen.');
+                }
                 // The key of the other mode no longer exists, so such a payment cannot be
                 // refunded here.
                 if ($this->online($payment->provider) && $payment->testMode !== $testMode) {
@@ -266,6 +306,9 @@ final readonly class PaymentService
         $result = $this->connection->transactional(
             function () use ($id, $money, $operation, &$rejected): RefundResult|null {
                 $payment = $this->repository->find($id, true);
+                if ($payment->refundReview) {
+                    throw new \InvalidArgumentException('Erstattung zurückgesetzt. Bitte Zahlungen und Belege manuell abgleichen.');
+                }
                 $existing = $this->connection->fetchAssociative('SELECT * FROM tl_nw_payment_refund WHERE operation_token = ? FOR UPDATE', [$operation]);
                 if (false === $existing) {
                     throw new \RuntimeException('Refund operation missing.');
@@ -279,8 +322,14 @@ final readonly class PaymentService
                     return null;
                 }
 
+                $gateway = $this->provider($payment->provider);
+                $window = $gateway instanceof RetryPolicyInterface ? $gateway->refundRetrySeconds() : null;
+                if (null !== $window && (int) $existing['created_at'] + $window <= time()) {
+                    throw new \InvalidArgumentException('Ungeklärte Erstattung. Bitte zuerst beim Zahlungsanbieter prüfen.');
+                }
+
                 try {
-                    $result = $this->provider($payment->provider)->refund($payment, $money, $operation);
+                    $result = $gateway->refund($payment, $money, $operation);
                 } catch (RefundRejectedException $exception) {
                     // The provider definitively refused the request: keep that, free the reservation.
                     $this->connection->update('tl_nw_payment_refund', ['status' => RefundStatus::Failed->value, 'reason' => mb_substr($exception->getMessage(), 0, 255), 'tstamp' => time()], ['operation_token' => $operation]);
@@ -309,7 +358,7 @@ final readonly class PaymentService
         // A reservation without a provider reference is retried with refund(); one with
         // a reference is read again through RefundReconcilerInterface.
         $online = $this->providerIds(static fn (PaymentProviderInterface $provider): bool => $provider->online());
-        $refunds = [] === $online ? [] : $this->connection->fetchAllAssociative("SELECT r.* FROM tl_nw_payment_refund r INNER JOIN tl_nw_payment p ON p.id = r.payment_id WHERE p.provider IN (?) AND r.succeeded = 0 AND r.status IN ('pending', 'requires_action') ORDER BY r.checked_at, r.id LIMIT 100", [$online], [ArrayParameterType::STRING]);
+        $refunds = [] === $online ? [] : $this->connection->fetchAllAssociative("SELECT r.* FROM tl_nw_payment_refund r INNER JOIN tl_nw_payment p ON p.id = r.payment_id WHERE p.refund_review <> '1' AND p.provider IN (?) AND r.succeeded = 0 AND r.status IN ('pending', 'requires_action') ORDER BY r.checked_at, r.id LIMIT 100", [$online], [ArrayParameterType::STRING]);
 
         foreach ($refunds as $refund) {
             try {
