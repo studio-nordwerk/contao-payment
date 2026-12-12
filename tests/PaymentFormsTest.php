@@ -13,7 +13,7 @@ final class PaymentFormsTest extends TestCase
 {
     public function testEveryPaymentFormHasItsOwnOperationToken(): void
     {
-        $view = new class() {
+        $view = new class {
             public string $error = '';
             public string $notice = '';
             public string $requestToken = 'csrf-fixture';
